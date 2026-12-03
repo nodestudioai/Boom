@@ -19,7 +19,8 @@
 
 > **English:** Boom is an open-source Loom alternative for Windows, macOS and Linux. Record your
 > screen and camera, then share a link. Videos are stored in **your own** Cloudflare account
-> (free tier), with automatic captions. The app is in Spanish.
+> (free tier), with automatic captions and a timeline editor (cut any part, fix and style captions)
+> that also works from the shared link, for the owner only. The app is in Spanish.
 
 ---
 
@@ -37,6 +38,13 @@
   navegador, sin cuenta, con velocidades de 0.5× a 2× y botón de descarga.
 - **Subtítulos automáticos**: Boom transcribe el video con IA y quien mira los prende o apaga con un
   botón, como en Loom.
+- **Editá tus videos** con una línea de tiempo, como en CapCut: cortá cualquier parte (del principio,
+  del medio o del final), corregí el texto de los subtítulos y elegí su estilo (Clásico, Mínimo o
+  Profesional), su tamaño y su lugar. Se edita desde Boom o desde la página del link, aunque ya lo
+  hayas compartido: el link no cambia y quien lo abre ve la versión editada. Boom rearma el archivo
+  de tu compu y guarda el original aparte, así siempre podés recuperar lo que cortaste.
+- **Solo vos editás**: en la página del link, el botón *Editar* aparece únicamente en los navegadores
+  que habilitaste desde Boom. Quien recibe el link solo mira.
 - **Tu logo** chiquito en una esquina del video (opcional).
 - Si cambiás el nombre del video en Boom, cambia también en el link.
 

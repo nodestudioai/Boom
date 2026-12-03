@@ -13,3 +13,6 @@ docs/superpowers/
 .claude/
 .DS_Store
 Thumbs.db
+
+# Bocetos de diseño (herramienta de brainstorming)
+.superpowers/

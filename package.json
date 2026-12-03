@@ -1,6 +1,6 @@
 {
   "name": "boom",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Boom: grabá tu pantalla y tu cámara y compartí el video por link. Como Loom, pero open source.",
   "author": "NodeStudio",
   "private": true,

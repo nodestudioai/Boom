@@ -8,6 +8,7 @@ const progress = {};
 let knownMics = null;   // nombres de los micrófonos vistos, para avisar cuando se enchufa uno
 const TOGGLES = ['systemAudio', 'noiseSuppression', 'mirror', 'rounded', 'watermark', 'micMono', 'captions'];
 let captioning = {};    // videos a los que se les están haciendo subtítulos: id -> avance
+let rendering = {};     // videos editados que se están rearmando: id -> avance
 
 // ---------- utilidades ----------
 function toast(text, kind = 'info') {
@@ -126,7 +127,7 @@ function paintLibrary(items) {
     if (picking && !it.missing) el.onclick = (e) => { if (e.detail <= 1) togglePick(it.id); };
     const thumb = document.createElement('div');
     thumb.className = 'thumb';
-    if (it.thumb) thumb.style.backgroundImage = `url("app://boom/_thumb/${encodeURIComponent(it.id)}")`;
+    if (it.thumb) thumb.style.backgroundImage = `url("app://boom/_thumb/${encodeURIComponent(it.id)}?v=${encodeURIComponent(it.editedAt || '')}")`;
     thumb.innerHTML = `<span class="pick">${order >= 0 ? order + 1 : ''}</span><b>${fmtDur(it.durationSec)}</b>`;
     thumb.onclick = (e) => { if (picking) return; e.stopPropagation(); B.invoke('boom:lib:open', it.id); };
     const body = document.createElement('div');
@@ -137,7 +138,7 @@ function paintLibrary(items) {
     title.onkeydown = (e) => { if (e.key === 'Enter') title.blur(); };
     const meta = document.createElement('div');
     meta.className = 'meta';
-    meta.textContent = `${fmtDate(it.createdAt)} · ${it.width}×${it.height}`;
+    meta.textContent = `${fmtDate(it.createdAt)} · ${it.width}×${it.height}${it.edit && it.edit.cuts && it.edit.cuts.length ? ' · editado' : ''}`;
     if (it.share) {
       const sh = document.createElement('span');
       sh.className = 'shared'; sh.textContent = ' · con link';
@@ -156,6 +157,9 @@ function paintLibrary(items) {
       btns.appendChild(gone);
     } else {
       btn('Ver', () => B.invoke('boom:lib:open', it.id));
+      const r = rendering[it.id];
+      if (r != null) btn(`Rearmando ${Math.round(r * 100)}%`, () => {}).disabled = true;
+      else btn('✂ Editar', () => doEdit(it));
       btn('Carpeta', () => B.invoke('boom:lib:reveal', it.id));
     }
     const p = progress[it.id];
@@ -185,6 +189,11 @@ async function doCaptions(it, on) {
     if (r.needsSetup) { showTab('compartir'); toast('Primero configurá dónde se suben los videos.', 'warn'); }
     else toast((on ? 'No pude hacer los subtítulos: ' : 'No pude quitar los subtítulos: ') + r.error, 'error');
   } else if (!on) toast('Listo: el link ya no muestra subtítulos.', 'ok');
+}
+
+async function doEdit(it) {
+  const r = await B.invoke('boom:lib:edit', it.id);
+  if (!r.ok) toast('No pude abrir el editor: ' + r.error, 'error');
 }
 
 async function doShare(it, b) {
@@ -288,6 +297,7 @@ async function meter() {
 async function init() {
   state = await B.invoke('boom:getState');
   settings = state.settings;
+  rendering = state.rendering || {};
   fillSelect($('display'), state.displays.map((d) => ({ value: String(d.id), label: `${d.label} · ${d.width}×${d.height}` })),
     String(settings.displayId ?? (state.displays.find((d) => d.primary) || state.displays[0] || {}).id));
   paint();
@@ -336,6 +346,12 @@ async function init() {
     const r = await B.invoke('boom:cloud:test');
     toast(r.ok ? 'Conexión correcta.' : 'No conecta: ' + r.error, r.ok ? 'ok' : 'error');
   };
+  $('loginLink').onclick = async () => {
+    const r = await B.invoke('boom:cloud:loginLink');
+    if (r.ok) toast(`Link copiado. Abrilo en el navegador que quieras habilitar (dura ${r.minutes} minutos y sirve una vez).`, 'ok');
+    else if (r.needsSetup) toast('Primero configurá y guardá la dirección y el token.', 'warn');
+    else toast('No pude crear el link: ' + r.error, 'error');
+  };
   navigator.mediaDevices.addEventListener('devicechange', loadDevices);
 }
 
@@ -357,6 +373,7 @@ B.on('boom:done', (item) => {
 // Mientras se escribe un nombre no se redibuja la lista (se perdería lo escrito).
 const editing = () => document.activeElement && document.activeElement.classList.contains('title');
 B.on('boom:captioning', (map) => { captioning = map || {}; if (state && !picking && !editing()) paintLibrary(state.library); });
+B.on('boom:rendering', (map) => { rendering = map || {}; if (state && !picking && !editing()) paintLibrary(state.library); });
 B.on('boom:progress', ({ id, p }) => {
   if (p == null) delete progress[id]; else progress[id] = p;
   const b = document.querySelector(`[data-share="${CSS.escape(id)}"]`);

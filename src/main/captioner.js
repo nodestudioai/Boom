@@ -41,8 +41,10 @@ async function makeCaptions({ filePath, id, baseUrl, token, language, workDir, o
       prompt = segs.slice(-2).map((s) => s.text).join(' ').slice(-300);
       onProgress(0.05 + 0.9 * ((i + 1) / plan.length));
     }
-    const cues = buildCues(all);
+    const cues = buildCues(all, { withWords: true });
     if (!cues.length) throw new Error('No se escuchó ninguna voz en el video');
+    // Con sus palabras, para el editor y el estilo "Profesional". Si el Worker es viejo, sigue igual.
+    await uploader.putCues({ id, cues, baseUrl, token }).catch((err) => console.warn('[boom] subtítulos con palabras:', err.message));
     await uploader.putCaptions({ id, vtt: toVtt(cues), language: lang, baseUrl, token });
     onProgress(1);
     return { cues: cues.length, language: lang };

@@ -3,6 +3,7 @@ const { app, ipcMain, screen, desktopCapturer, globalShortcut, session, shell, c
 const path = require('path');
 const fs = require('fs');
 const { pathToFileURL } = require('url');
+const { Readable } = require('stream');
 
 const { createTakes } = require('../core/takes');
 const { videoBitrate, MIME_CANDIDATES, AUDIO_BPS, isH264 } = require('../core/quality');
@@ -13,6 +14,7 @@ const { createSessionFiles } = require('./session');
 const exporter = require('./exporter');
 const uploader = require('./uploader');
 const captioner = require('./captioner');
+const edits = require('../core/edits');
 const W = require('./windows');
 
 const SMOKE = process.env.BOOM_SMOKE === '1';
@@ -466,14 +468,21 @@ async function share(id) {
   }
   const { baseUrl, token } = settings.get().cloud;
   if (!baseUrl || !token) return { ok: false, needsSetup: true };
-  if (!fs.existsSync(item.file)) return { ok: false, error: 'El archivo de video ya no está en tu PC' };
+  // Si el video ya se editó, se sube el original con sus cortes: así se puede seguir editando desde el link.
+  const source = originalOf(item);
+  if (!fs.existsSync(source)) return { ok: false, error: 'El archivo de video ya no está en tu PC' };
   try {
     const res = await uploader.upload({
-      filePath: item.file, thumbPath: item.thumb, baseUrl, token,
-      meta: { title: item.title, durationSec: item.durationSec, width: item.width, height: item.height, createdAt: item.createdAt },
+      filePath: source, thumbPath: item.thumb, baseUrl, token,
+      meta: { title: item.title, durationSec: originalDuration(item), width: item.width, height: item.height, createdAt: item.createdAt },
       onProgress: (p) => sendTo(wins.panel, 'boom:progress', { id, p }),
     });
     library.update(id, { share: { ...res, title: item.title } });
+    if (item.edit) {
+      const r = await uploader.putEdit({ id: res.id, edit: { cuts: item.edit.cuts, style: item.edit.style, cues: null }, baseUrl, token });
+      library.update(id, { edit: { ...item.edit, rev: r.rev }, uploadedSig: null });
+      if (r.pending) queueRender(id); // sube el video ya editado
+    }
     clipboard.writeText(res.url);
     sendTo(wins.panel, 'boom:library', library.list());
     // Los subtítulos se hacen después: el link ya funciona mientras tanto.
@@ -501,12 +510,12 @@ async function addCaptions(id) {
   if (captioning.has(id)) return { ok: false, error: 'Ya estoy haciendo los subtítulos de este video' };
   const { baseUrl, token } = settings.get().cloud;
   if (!baseUrl || !token) return { ok: false, needsSetup: true };
-  if (!fs.existsSync(item.file)) return { ok: false, error: 'El archivo de video ya no está en tu PC' };
+  if (!fs.existsSync(originalOf(item))) return { ok: false, error: 'El archivo de video ya no está en tu PC' };
   captioning.set(id, 0);
   pushCaptioning();
   try {
     const r = await captioner.makeCaptions({
-      filePath: item.file, id: item.share.id, baseUrl, token,
+      filePath: originalOf(item), id: item.share.id, baseUrl, token, // los tiempos van en el original
       language: settings.get().captionsLang,
       workDir: path.join(app.getPath('userData'), 'subtitulos', id),
       onProgress: (p) => { captioning.set(id, p); pushCaptioning(); },
@@ -612,12 +621,236 @@ async function removeItem(id) {
     await uploader.remove({ id: item.share.id, baseUrl, token })
       .catch((err) => toast('No pude borrar el link: ' + err.message, 'warn'));
   }
-  for (const f of [item.file, item.thumb]) {
+  const ed = editorWins.get(id);
+  if (alive(ed)) ed.destroy();
+  for (const f of [item.file, item.thumb, item.original]) {
     if (f && fs.existsSync(f)) await shell.trashItem(f).catch(() => {});
   }
   library.remove(id);
   sendTo(wins.panel, 'boom:library', library.list());
   return { ok: true };
+}
+
+// ---------- Editar ----------
+// Los cortes se guardan como "instrucciones" sobre el video original (que queda guardado aparte),
+// y Boom rearma el archivo de Videos/Boom con ffmpeg. Si el video tiene link, la edición vive en el
+// Worker: el link la muestra al instante y Boom sube el archivo ya editado cuando termina de armarlo.
+const editorWins = new Map();   // id del video -> ventana del editor
+const rendering = new Map();    // id del video -> avance (0..1) mientras se rearma
+const pushRendering = () => sendTo(wins.panel, 'boom:rendering', Object.fromEntries(rendering));
+const originalsDir = () => path.join(app.getPath('userData'), 'originales');
+const originalOf = (item) => (item.original && fs.existsSync(item.original) ? item.original : item.file);
+const originalDuration = (item) => item.originalDurationSec || item.durationSec;
+const cloudOf = () => { const { baseUrl, token } = settings.get().cloud; return baseUrl && token ? { baseUrl, token } : null; };
+const sharedId = (item) => (item && item.share && item.share.id) || null;
+
+// La primera vez que se edita, el original se guarda aparte: el editor trabaja sobre esa copia
+// (así el archivo de Videos/Boom se puede reemplazar aunque el editor esté abierto) y siempre se
+// puede volver atrás.
+async function ensureOriginal(id) {
+  const item = library.get(id);
+  if (item.original && fs.existsSync(item.original)) return item;
+  if (!fs.existsSync(item.file)) throw new Error('el video ya no está en tu PC');
+  fs.mkdirSync(originalsDir(), { recursive: true });
+  let dest = path.join(originalsDir(), `${id}.mp4`);
+  for (let n = 2; fs.existsSync(dest); n++) dest = path.join(originalsDir(), `${id} (${n}).mp4`);
+  await fs.promises.copyFile(item.file, dest + '.copiando');
+  fs.renameSync(dest + '.copiando', dest);
+  return library.update(id, { original: dest, originalDurationSec: item.durationSec });
+}
+
+async function openEditor(id) {
+  const item = library.get(id);
+  if (!item) return { ok: false, error: 'No encontré esa grabación' };
+  if (!fs.existsSync(originalOf(item))) return { ok: false, error: 'El archivo de video ya no está en tu PC' };
+  const open = editorWins.get(id);
+  if (alive(open)) { open.show(); open.focus(); return { ok: true }; }
+  if (!item.original || !fs.existsSync(item.original)) {
+    sendTo(wins.panel, 'boom:busy', 'Preparando el editor…');
+    try { await ensureOriginal(id); } catch (err) { return { ok: false, error: err.message || String(err) }; }
+    finally { sendTo(wins.panel, 'boom:busy', null); }
+    if (alive(editorWins.get(id))) return { ok: true };
+  }
+  const w = W.createEditor(id, item.title);
+  editorWins.set(id, w);
+  let closing = false;
+  w.on('close', (e) => {
+    if (closing || quitting) return;
+    e.preventDefault();
+    w.webContents.executeJavaScript('window.__boomEditor ? window.__boomEditor.dirty : false').catch(() => false).then(async (dirty) => {
+      if (dirty) {
+        const r = await dialog.showMessageBox(w, {
+          type: 'question', buttons: ['Guardar y cerrar', 'Cerrar sin guardar', 'Cancelar'], defaultId: 0, cancelId: 2,
+          title: 'Cambios sin guardar', message: 'Tenés cambios sin guardar en este video.',
+        });
+        if (r.response === 2) return;
+        if (r.response === 0) {
+          const ok = await w.webContents.executeJavaScript('window.__boomEditor.save().then(() => !window.__boomEditor.dirty)').catch(() => false);
+          if (!ok) return; // no se pudo guardar: el editor ya muestra por qué
+        }
+      }
+      closing = true;
+      if (alive(w)) w.close();
+    });
+  });
+  w.on('closed', () => { editorWins.delete(id); syncPending(); });
+  return { ok: true };
+}
+
+async function editorLoad(id) {
+  const item = library.get(id);
+  if (!item) return { ok: false, error: 'No encontré esa grabación' };
+  const base = {
+    ok: true, title: item.title, videoUrl: `app://boom/_video/${encodeURIComponent(id)}`,
+    durationSec: originalDuration(item), shared: !!sharedId(item),
+  };
+  const cloud = cloudOf();
+  if (sharedId(item) && cloud) {
+    try {
+      const r = await uploader.getEdit({ id: sharedId(item), ...cloud });
+      return { ...base, durationSec: r.meta.durationSec || base.durationSec, edit: r.edit, cues: r.cues, style: r.style, captions: r.meta.captions };
+    } catch (err) {
+      const old = /404/.test(err.message) ? ' Puede que tu Boom en la nube esté desactualizado: corré "npx wrangler deploy" en la carpeta cloud.' : '';
+      return { ok: false, error: 'No pude traer la edición del link: ' + err.message + old };
+    }
+  }
+  return { ...base, edit: item.edit || null, cues: null, style: item.edit ? item.edit.style : null, captions: false };
+}
+
+async function editorSave(id, payload) {
+  const item = library.get(id);
+  if (!item) return { ok: false, error: 'No encontré esa grabación' };
+  const D = originalDuration(item);
+  const cuts = edits.normalizeCuts(payload && payload.cuts, D);
+  if (D && edits.editedDuration(cuts, D) < 0.5) return { ok: false, error: 'No podés cortar todo el video' };
+  const style = edits.normalizeStyle(payload && payload.style);
+  let rev = ((item.edit && item.edit.rev) || 0) + 1;
+  if (sharedId(item)) {
+    const cloud = cloudOf();
+    if (!cloud) return { ok: false, error: 'Falta configurar los links en la pestaña Compartir' };
+    try {
+      const r = await uploader.putEdit({ id: sharedId(item), edit: { cuts, style, cues: payload.cues || null, baseRev: payload.baseRev }, ...cloud });
+      rev = r.rev;
+    } catch (err) {
+      return { ok: false, error: err.message || String(err) };
+    }
+  }
+  library.update(id, { edit: { rev, cuts, style }, uploadedSig: null });
+  queueRender(id);
+  return { ok: true, rev, shared: !!sharedId(item) };
+}
+
+// Rearmar de a un video por vez.
+let renderChain = Promise.resolve();
+const queued = new Set();
+function queueRender(id) {
+  if (queued.has(id)) return;
+  queued.add(id);
+  if (!rendering.has(id)) { rendering.set(id, 0); pushRendering(); }
+  renderChain = renderChain.then(() => { queued.delete(id); return renderItem(id); }).catch((err) => console.error('[boom] rearmar:', err));
+}
+
+function replaceFile(tmp, dest) {
+  try {
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    if (/EBUSY|EPERM|EACCES/.test(err.code || '')) throw new Error('el video está abierto en otro programa. Cerralo y volvé a guardar.');
+    throw err;
+  }
+}
+
+async function renderItem(id) {
+  let item = library.get(id);
+  if (!item || !item.edit) { rendering.delete(id); pushRendering(); return; }
+  const D = originalDuration(item);
+  const sig = edits.cutsSignature(item.edit.cuts, D);
+  const shareId = sharedId(item);
+  rendering.set(id, 0); pushRendering();
+  try {
+    if (sig !== (item.renderedSig || '')) {
+      item = await ensureOriginal(id);
+      let durationSec;
+      if (!sig) {
+        // Sin cortes: vuelve el original.
+        const tmp = item.file.replace(/\.mp4$/i, '') + '.editando.mp4';
+        await fs.promises.copyFile(item.original, tmp);
+        replaceFile(tmp, item.file);
+        durationSec = item.originalDurationSec;
+      } else {
+        const out = await exporter.cutVideo({
+          inPath: item.original, outPath: item.file, kept: edits.keptRanges(item.edit.cuts, D),
+          onProgress: (p) => { rendering.set(id, shareId ? p * 0.75 : p); pushRendering(); },
+        });
+        replaceFile(out.tmpPath, item.file);
+        durationSec = out.durationSec;
+      }
+      const thumb = await exporter.makeThumb(item.file, item.thumb || item.file.replace(/\.mp4$/i, '.jpg'), durationSec);
+      item = library.update(id, { durationSec, renderedSig: sig, thumb: thumb || item.thumb, editedAt: new Date().toISOString() });
+      sendTo(wins.panel, 'boom:library', library.list());
+    }
+    const cloud = cloudOf();
+    if (shareId && cloud && item.uploadedSig !== sig) {
+      if (sig) {
+        const r = await uploader.uploadRender({
+          id: shareId, filePath: item.file, thumbPath: item.thumb, sig, durationSec: item.durationSec, ...cloud,
+          onProgress: (p) => { rendering.set(id, 0.75 + p * 0.25); pushRendering(); },
+        });
+        if (r.ok) library.update(id, { uploadedSig: sig });
+      } else {
+        await uploader.donePending({ id: shareId, ...cloud }).catch(() => {});
+        if (item.thumb) await uploader.putThumbFile({ id: shareId, thumbPath: item.thumb, ...cloud }).catch(() => {});
+        library.update(id, { uploadedSig: '' });
+      }
+    }
+  } catch (err) {
+    console.error('[boom] rearmar:', err);
+    toast(`No pude rearmar "${item.title}": ${err.message || err}`, 'error');
+  } finally {
+    rendering.delete(id);
+    pushRendering();
+    sendTo(wins.panel, 'boom:library', library.list());
+  }
+}
+
+// Ediciones hechas desde el navegador (con Boom cerrado o en otra ventana): se traen y se rearman.
+let syncing = false;
+async function syncPending() {
+  const cloud = cloudOf();
+  if (!cloud || syncing) return;
+  const byShare = new Map(library.list().filter((i) => sharedId(i)).map((i) => [sharedId(i), i]));
+  if (!byShare.size) return;
+  syncing = true;
+  try {
+    const r = await uploader.pending(cloud);
+    for (const p of r.videos || []) {
+      const item = byShare.get(p.id);
+      if (!item || queued.has(item.id) || rendering.has(item.id)) continue;
+      library.update(item.id, { edit: { rev: p.rev, cuts: p.cuts || [], style: (item.edit && item.edit.style) || null }, uploadedSig: null });
+      queueRender(item.id);
+    }
+  } catch (err) {
+    console.warn('[boom] ediciones pendientes:', err.message || err);
+  } finally {
+    syncing = false;
+  }
+}
+
+// El video tal cual está en disco, con saltos (Range), para el editor.
+function fileResponse(file, request) {
+  if (!file || !fs.existsSync(file)) return new Response('', { status: 404 });
+  const size = fs.statSync(file).size;
+  const headers = { 'content-type': 'video/mp4', 'accept-ranges': 'bytes' };
+  const m = /bytes=(\d*)-(\d*)/.exec(request.headers.get('range') || '');
+  if (m && (m[1] || m[2])) {
+    const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+    const end = m[1] && m[2] ? Math.min(size - 1, Number(m[2])) : size - 1;
+    if (start >= size || start > end) return new Response('', { status: 416, headers: { 'content-range': `bytes */${size}` } });
+    return new Response(Readable.toWeb(fs.createReadStream(file, { start, end })), {
+      status: 206, headers: { ...headers, 'content-range': `bytes ${start}-${end}/${size}`, 'content-length': String(end - start + 1) },
+    });
+  }
+  return new Response(Readable.toWeb(fs.createReadStream(file)), { status: 200, headers: { ...headers, 'content-length': String(size) } });
 }
 
 // ---------- Canales ----------
@@ -643,7 +876,7 @@ function wireIpc() {
 
   ipcMain.handle('boom:getState', () => ({
     settings: settings.get(), displays: displays(), library: library.list(), status: status(),
-    outDir: outDir(), version: app.getVersion(), platform: process.platform,
+    outDir: outDir(), version: app.getVersion(), platform: process.platform, rendering: Object.fromEntries(rendering),
   }));
   ipcMain.handle('boom:setSettings', (_e, patch) => applySettings(patch || {}));
   ipcMain.handle('boom:shrinkCamera', () => applySettings({ shape: prevShape }));
@@ -673,6 +906,20 @@ function wireIpc() {
   ipcMain.handle('boom:lib:openLink', (_e, id) => { const i = library.get(id); if (i && i.share) shell.openExternal(i.share.url); });
   ipcMain.handle('boom:lib:delete', (_e, id) => removeItem(id));
   ipcMain.handle('boom:lib:merge', (_e, ids) => mergeItems(ids));
+  ipcMain.handle('boom:lib:edit', (_e, id) => openEditor(id));
+  ipcMain.handle('boom:editor:load', (_e, id) => editorLoad(id));
+  ipcMain.handle('boom:editor:save', (_e, id, payload) => editorSave(id, payload));
+  ipcMain.handle('boom:cloud:loginLink', async () => {
+    const cloud = cloudOf();
+    if (!cloud) return { ok: false, needsSetup: true };
+    try {
+      const r = await uploader.loginLink({ next: '/', ...cloud });
+      clipboard.writeText(r.url);
+      return { ok: true, url: r.url, minutes: r.minutes };
+    } catch (err) {
+      return { ok: false, error: err.message || String(err) };
+    }
+  });
   ipcMain.handle('boom:pickWatermark', async () => {
     const r = await dialog.showOpenDialog(wins.panel, {
       title: 'Elegí tu logo', properties: ['openFile'],
@@ -708,6 +955,11 @@ function serveApp() {
       return new Response('', { status: 404 });
     }
     if (rel === '_watermark') return net.fetch(pathToFileURL(watermarkSource()).toString());
+    if (rel.startsWith('_video/')) {
+      // El editor trabaja siempre sobre el original (con todo lo que se grabó).
+      const item = library.get(rel.slice('_video/'.length));
+      return item ? fileResponse(originalOf(item), request) : new Response('', { status: 404 });
+    }
     if (rel.startsWith('_core/')) {
       // Lógica compartida (geometría de la cámara) que también usa la ventana de la burbuja.
       const name = path.basename(rel);
@@ -741,6 +993,8 @@ if (!app.requestSingleInstanceLock()) {
     wireIpc();
     // Nombres cambiados mientras no había conexión (o antes de que existiera esta función).
     setTimeout(() => library.list().forEach((i) => syncTitle(i.id, { quiet: true })), 3000);
+    // Ediciones hechas desde el navegador mientras Boom estaba cerrado (y cada tanto, por si editás desde el celular).
+    if (!SMOKE) { setTimeout(syncPending, 5000); setInterval(syncPending, 60 * 1000); }
     wins.engine = W.createEngine();
     wins.panel = W.createPanel();
     wins.panel.on('close', (e) => {

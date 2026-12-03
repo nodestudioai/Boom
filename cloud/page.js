@@ -1,5 +1,6 @@
 // La página que ve quien abre un link de Boom. Paleta del logo: azul #2068D7 y blanco.
 import { LOGO_PNG_BASE64 } from './assets.js';
+import edits from '../src/core/edits.js';
 
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -38,15 +39,19 @@ const BASE_CSS = `
   a.btn.primary:hover { filter: brightness(1.08); }
 `;
 
-export function page(meta, origin) {
+// view: cómo quedó editado (ver viewOf en worker.js). owner: quien mira es el dueño.
+export function page(meta, view, origin, { owner = false } = {}) {
   const title = esc(meta.title);
-  const video = `${origin}/media/${meta.id}.mp4`;
-  const poster = `${origin}/media/${meta.id}.jpg`;
+  const ver = view.rev ? `?v=${view.rev}` : '';
+  const video = `${origin}/media/${meta.id}.mp4${ver}`;
+  const poster = `${origin}/media/${meta.id}.jpg${ver}`;
   const ratio = meta.width && meta.height ? `${meta.width} / ${meta.height}` : '16 / 9';
   const cc = !!meta.captions;
   const ccLang = /^[a-z]{2}$/.test(meta.captionsLang || '') ? meta.captionsLang : 'es';
   // ?v= cambia cuando se rehacen los subtítulos, para que el navegador no use los viejos.
-  const track = cc ? `<track id="cc" kind="captions" srclang="${ccLang}" label="Subtítulos" src="${origin}/media/${meta.id}.vtt?v=${esc(meta.captionsAt || '1')}">` : '';
+  const track = cc ? `<track id="cc" kind="captions" srclang="${ccLang}" label="Subtítulos" src="${origin}/media/${meta.id}.vtt?v=${esc(meta.captionsAt || '1')}-${view.rev}">` : '';
+  // Lo que usa el reproductor: subtítulos ya corridos, estilo y partes a saltar.
+  const data = JSON.stringify({ cues: cc ? view.cues || [] : [], style: view.style, skip: view.skip }).replace(/</g, '\\u003c');
   return `<!doctype html>
 <html lang="es"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -65,11 +70,8 @@ ${meta.width ? `<meta property="og:video:width" content="${meta.width}"><meta pr
 <style>${BASE_CSS}
   main { max-width: 1100px; margin: 0 auto; padding: 4px 16px 28px; }
   .player { position: relative; container-type: inline-size; background: #000; border-radius: 16px; overflow: hidden; box-shadow: var(--shadow); border: 1px solid var(--line); }
-  /* Subtítulos al estilo Loom: abajo al centro, letra blanca sobre una caja oscura. */
-  .subs { position: absolute; left: 50%; bottom: calc(5% + 34px); transform: translateX(-50%); width: max-content; max-width: 94%; text-align: center; pointer-events: none;
-          color: #fff; background: rgba(0,0,0,.78); border-radius: .4em; padding: .25em .6em .3em; white-space: pre-line;
-          font: 600 clamp(10px, 3.1cqw, 28px)/1.3 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; letter-spacing: .1px; }
-  .subs:empty, .subs.off { display: none; }
+  /* Subtítulos: estilo, tamaño y lugar los elige el dueño en el editor. */
+  ${edits.SUBS_CSS}
   video::cue { color: #fff; background: rgba(0,0,0,.78); font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
   #ccBtn { display: inline-flex; align-items: center; gap: 7px; }
   #ccBtn svg { width: 20px; height: 20px; }
@@ -100,19 +102,22 @@ ${meta.width ? `<meta property="og:video:width" content="${meta.width}"><meta pr
   <button id="copy">Copiar link</button>
 </header>
 <main>
-<div class="player"><video id="v" controls playsinline preload="metadata" poster="${poster}" src="${video}">${track}</video><div class="subs" id="subs"></div></div>
+<div class="player" id="player"><video id="v" controls playsinline preload="metadata" poster="${poster}" src="${video}">${track}</video><div class="boom-subs" id="subs"></div></div>
 <h1>${title}</h1>
-<div class="meta"><span id="when" data-iso="${esc(meta.createdAt)}"></span>${meta.durationSec ? fmtDur(meta.durationSec) : ''}</div>
+<div class="meta"><span id="when" data-iso="${esc(meta.createdAt)}"></span>${view.durationSec ? fmtDur(view.durationSec) : ''}</div>
 <div class="bar">
   <div class="speeds" id="speeds"><span>Velocidad</span></div>
   ${cc ? `<button id="ccBtn" title="Subtítulos (tecla C)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M10.5 10.2a2.4 2.4 0 1 0 0 3.6M17 10.2a2.4 2.4 0 1 0 0 3.6"/></svg>Subtítulos</button>` : ''}
   <span class="grow"></span>
-  <a class="btn primary" href="/media/${meta.id}.mp4?dl=1">Descargar</a>
+  ${owner ? `<a class="btn" id="editBtn" href="/v/${meta.id}/editar">✂ Editar</a>` : ''}
+  ${view.pending ? '' : `<a class="btn primary" href="/media/${meta.id}.mp4?dl=1${view.rev ? '&v=' + view.rev : ''}">Descargar</a>`}
 </div>
 <p class="keys">Teclas: espacio pausa · ← → saltan 5 s · &lt; &gt; cambian la velocidad${cc ? ' · C prende o apaga los subtítulos' : ''}</p>
 </main>
 <footer><img src="/logo.png" alt="">Grabado con Boom</footer>
+<script src="/_core/edits.js"></script>
 <script>
+  const VIEW = ${data};
   const v = document.getElementById('v');
   const RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
   const box = document.getElementById('speeds');
@@ -142,21 +147,32 @@ ${meta.width ? `<meta property="og:video:width" content="${meta.width}"><meta pr
     else if ((e.key === 'c' || e.key === 'C') && ccBtn) setCC(!ccOn);
   });
 
-  // Subtítulos: se dibujan encima del video (como Loom). En pantalla completa del navegador
-  // se usan los del propio reproductor, porque ahí no se ve nada que esté por fuera del video.
+  // Partes cortadas: mientras el video editado no está armado, el reproductor las salta.
+  const skip = VIEW.skip || [];
+  function jumpCuts() {
+    if (!skip.length) return;
+    const c = BoomEdits.cutAt(v.currentTime, skip);
+    if (c) v.currentTime = Math.min(c[1] + 0.001, v.duration || c[1]);
+  }
+
+  // Subtítulos: se dibujan encima del video con el estilo elegido. En pantalla completa del
+  // navegador se usan los del propio reproductor, porque ahí no se ve nada que esté por fuera del video.
   const ccBtn = document.getElementById('ccBtn');
   const subs = document.getElementById('subs');
   const tr = v.textTracks && v.textTracks[0];
   let ccOn = false;
+  BoomEdits.placeSubs(subs, VIEW.style);
   function fullscreenVideo() { return document.fullscreenElement === v || document.webkitFullscreenElement === v || v.webkitDisplayingFullscreen; }
   function paintCC() {
-    if (!tr) return;
     const native = ccOn && fullscreenVideo();
-    tr.mode = native ? 'showing' : ccOn ? 'hidden' : 'disabled';
+    if (tr) tr.mode = native ? 'showing' : 'disabled';
     subs.classList.toggle('off', !ccOn || native);
-    const cue = ccOn && tr.activeCues && tr.activeCues[0];
-    subs.textContent = cue ? cue.text : '';
+    if (ccOn && !native) BoomEdits.paintSubs(subs, VIEW.cues, v.currentTime, VIEW.style.preset);
   }
+  function tick() { jumpCuts(); paintCC(); if (!v.paused) requestAnimationFrame(tick); }
+  v.addEventListener('play', () => requestAnimationFrame(tick));
+  v.addEventListener('timeupdate', () => { jumpCuts(); paintCC(); });
+  v.addEventListener('seeked', () => { jumpCuts(); paintCC(); });
   function setCC(on) {
     ccOn = on;
     try { localStorage.setItem('boom-subtitulos', on ? '1' : '0'); } catch (e) {}
@@ -164,16 +180,15 @@ ${meta.width ? `<meta property="og:video:width" content="${meta.width}"><meta pr
     ccBtn.setAttribute('aria-pressed', String(on));
     paintCC();
   }
-  if (ccBtn && tr) {
+  if (ccBtn) {
     let pref = null;
     try { pref = localStorage.getItem('boom-subtitulos'); } catch (e) {}
-    tr.addEventListener('cuechange', paintCC);
     ['fullscreenchange', 'webkitfullscreenchange'].forEach((ev) => document.addEventListener(ev, paintCC));
-    v.addEventListener('webkitbeginfullscreen', () => { if (ccOn) tr.mode = 'showing'; });
+    v.addEventListener('webkitbeginfullscreen', () => { if (ccOn && tr) tr.mode = 'showing'; });
     v.addEventListener('webkitendfullscreen', paintCC);
     ccBtn.onclick = () => setCC(!ccOn);
     setCC(pref !== '0'); // prendidos salvo que esta persona los haya apagado antes
-  }
+  } else subs.classList.add('off');
   // La fecha se muestra en el idioma y la hora de quien mira.
   const when = document.getElementById('when');
   const d = new Date(when.dataset.iso);

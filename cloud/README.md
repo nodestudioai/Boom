@@ -89,6 +89,23 @@ link, usá **Agregar subtítulos** en *Mis videos*.
 
 Quien mira el link los prende o apaga con el botón **Subtítulos** (o la tecla `C`).
 
+## Editar desde el navegador
+
+Los videos con link se editan también desde su página (cortes, texto y estilo de los subtítulos),
+pero solo en navegadores que habilitaste vos:
+
+1. En Boom, pestaña **Compartir**, tocá **Copiar link para habilitar un navegador**.
+2. Abrí ese link en el navegador que quieras usar (sirve también el del celular). Dura 15 minutos y
+   sirve una sola vez.
+3. Listo: en la página de tus videos vas a ver **✂ Editar**.
+
+Quien recibe tus links nunca ve ese botón. Si cambiás el token (`npx wrangler secret put TOKEN`),
+todos los navegadores habilitados dejan de poder editar.
+
+Cuando guardás desde el navegador, el link muestra la versión editada al instante. Boom (la app)
+rearma el video ya editado la próxima vez que esté abierta, lo sube y reemplaza el archivo de tu
+compu. Hasta entonces, la página del link saltea las partes cortadas y no ofrece la descarga.
+
 ## Usar tu propio dominio (opcional)
 
 Si tu dominio ya está en Cloudflare, podés tener links como `https://videos.tuempresa.com/v/...`:
@@ -104,8 +121,8 @@ Los videos que ya compartiste siguen andando con la dirección vieja.
 
 ## Qué ve la otra persona
 
-Una página con el video, velocidades de 0.5× a 2×, subtítulos, botón de descarga y atajos de
-teclado. No necesita cuenta ni instalar nada. Los links no aparecen en buscadores, pero
+Una página con el video (ya editado, si lo editaste), velocidades de 0.5× a 2×, subtítulos, botón de
+descarga y atajos de teclado. No necesita cuenta ni instalar nada. Los links no aparecen en buscadores, pero
 **cualquiera que tenga el link puede ver el video**.
 
 ## Actualizar
@@ -118,6 +135,9 @@ npx wrangler deploy
 ```
 
 Tus videos y tu token no se tocan.
+
+> **Boom 0.5 o más nuevo** necesita este paso para poder editar videos (desde la app y desde el
+> navegador). Los links que ya tenías siguen andando igual.
 
 ## Borrar
 

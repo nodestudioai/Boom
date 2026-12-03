@@ -18,14 +18,11 @@ async function call(baseUrl, token, method, route, body, headers = {}) {
   return json || {};
 }
 
-async function upload({ filePath, thumbPath, meta, baseUrl, token, onProgress = () => {} }) {
+// Manda el archivo de a partes (con reintentos). query: lo que va después de "?" en cada parte.
+async function sendParts({ filePath, baseUrl, token, id, query, onProgress = () => {} }) {
   const size = fs.statSync(filePath).size;
   const parts = planParts(size);
   if (!parts.length) throw new Error('El archivo está vacío');
-
-  const { id, uploadId } = await call(baseUrl, token, 'POST', '/api/videos', JSON.stringify(meta || {}), {
-    'content-type': 'application/json',
-  });
   const fh = await fs.promises.open(filePath, 'r');
   const done = [];
   try {
@@ -36,8 +33,7 @@ async function upload({ filePath, thumbPath, meta, baseUrl, token, onProgress = 
       let r = null;
       for (let attempt = 1; ; attempt++) {
         try {
-          r = await call(baseUrl, token, 'PUT',
-            `/api/videos/${id}/parts/${p.n}?uploadId=${encodeURIComponent(uploadId)}`, buf,
+          r = await call(baseUrl, token, 'PUT', `/api/videos/${id}/parts/${p.n}?${query}`, buf,
             { 'content-type': 'application/octet-stream' });
           break;
         } catch (err) {
@@ -52,15 +48,56 @@ async function upload({ filePath, thumbPath, meta, baseUrl, token, onProgress = 
   } finally {
     await fh.close();
   }
+  return done;
+}
+
+const putThumb = ({ id, thumbPath, baseUrl, token }) =>
+  call(baseUrl, token, 'PUT', `/api/videos/${id}/thumb`, fs.readFileSync(thumbPath), { 'content-type': 'image/jpeg' });
+
+async function upload({ filePath, thumbPath, meta, baseUrl, token, onProgress = () => {} }) {
+  if (!fs.statSync(filePath).size) throw new Error('El archivo está vacío');
+  const { id, uploadId } = await call(baseUrl, token, 'POST', '/api/videos', JSON.stringify(meta || {}), {
+    'content-type': 'application/json',
+  });
+  const done = await sendParts({ filePath, baseUrl, token, id, query: `uploadId=${encodeURIComponent(uploadId)}`, onProgress });
   const fin = await call(baseUrl, token, 'POST', `/api/videos/${id}/complete`,
     JSON.stringify({ uploadId, parts: done, meta: meta || {} }), { 'content-type': 'application/json' });
 
   if (thumbPath && fs.existsSync(thumbPath)) {
-    await call(baseUrl, token, 'PUT', `/api/videos/${id}/thumb`, fs.readFileSync(thumbPath),
-      { 'content-type': 'image/jpeg' }).catch(() => {}); // la miniatura es opcional
+    await putThumb({ id, thumbPath, baseUrl, token }).catch(() => {}); // la miniatura es opcional
   }
   return { id, url: fin.url || `${baseUrl}/v/${id}` };
 }
+
+// ---------- Ediciones ----------
+const getEdit = ({ id, baseUrl, token }) => call(baseUrl, token, 'GET', `/api/videos/${id}/edit`);
+
+const putEdit = ({ id, edit, baseUrl, token }) =>
+  call(baseUrl, token, 'PUT', `/api/videos/${id}/edit`, JSON.stringify(edit), { 'content-type': 'application/json' });
+
+const pending = ({ baseUrl, token }) => call(baseUrl, token, 'GET', '/api/pending');
+
+// Sube el video ya editado. sig: los cortes con los que se armó (si cambiaron, el Worker lo descarta).
+async function uploadRender({ id, filePath, thumbPath, sig, durationSec, baseUrl, token, onProgress = () => {} }) {
+  const { uploadId, n } = await call(baseUrl, token, 'POST', `/api/videos/${id}/render`, JSON.stringify({ sig }),
+    { 'content-type': 'application/json' });
+  const done = await sendParts({ filePath, baseUrl, token, id,
+    query: `uploadId=${encodeURIComponent(uploadId)}&render=${encodeURIComponent(n)}`, onProgress });
+  const fin = await call(baseUrl, token, 'POST', `/api/videos/${id}/render/complete`,
+    JSON.stringify({ uploadId, n, parts: done, sig, durationSec }), { 'content-type': 'application/json' });
+  if (fin.ok && thumbPath && fs.existsSync(thumbPath)) await putThumb({ id, thumbPath, baseUrl, token }).catch(() => {});
+  return fin;
+}
+
+// Link de un solo uso que habilita un navegador para editar.
+const loginLink = ({ next, baseUrl, token }) =>
+  call(baseUrl, token, 'POST', '/api/login-link', JSON.stringify({ next }), { 'content-type': 'application/json' });
+
+// Avisa que una edición sin cortes ya quedó aplicada en la PC (no hay archivo que subir).
+const donePending = ({ id, baseUrl, token }) => call(baseUrl, token, 'DELETE', `/api/pending/${id}`);
+
+const putCues = ({ id, cues, baseUrl, token }) =>
+  call(baseUrl, token, 'PUT', `/api/videos/${id}/cues`, JSON.stringify(cues), { 'content-type': 'application/json' });
 
 async function remove({ id, baseUrl, token }) {
   await call(baseUrl, token, 'DELETE', `/api/videos/${id}`);
@@ -91,4 +128,7 @@ async function ping({ baseUrl, token }) {
   return call(baseUrl, token, 'GET', '/api/ping');
 }
 
-module.exports = { upload, remove, ping, rename, transcribe, putCaptions, deleteCaptions };
+module.exports = {
+  upload, remove, ping, rename, transcribe, putCaptions, deleteCaptions,
+  getEdit, putEdit, pending, donePending, uploadRender, loginLink, putCues, putThumbFile: putThumb,
+};

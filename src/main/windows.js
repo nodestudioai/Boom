@@ -25,6 +25,19 @@ function createPanel() {
   return win;
 }
 
+// El editor de cortes y subtítulos (el mismo que usa la página del link).
+function createEditor(id, title) {
+  const win = new BrowserWindow({
+    width: 1280, height: 860, minWidth: 900, minHeight: 640,
+    title: `Editar · ${title}`, icon: ICON, backgroundColor: '#0B1220', autoHideMenuBar: true, show: false,
+    webPreferences: prefs(),
+  });
+  win.removeMenu();
+  win.loadURL(page('editor', `?id=${encodeURIComponent(id)}`));
+  win.once('ready-to-show', () => win.show());
+  return win;
+}
+
 // Ventana oculta que abre pantalla y micrófono y graba.
 function createEngine() {
   const win = new BrowserWindow({ width: 320, height: 200, show: false, webPreferences: prefs() });
@@ -110,4 +123,4 @@ function createWatermark(bounds) {
   return win;
 }
 
-module.exports = { createPanel, createEngine, createBubble, createControl, createCountdown, createCorner, createWatermark, ICON };
+module.exports = { createPanel, createEditor, createEngine, createBubble, createControl, createCountdown, createCorner, createWatermark, ICON };

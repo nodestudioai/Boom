@@ -2,7 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
-const { concatList, normalizeArgs, exportArgs, thumbArgs } = require('../core/ffargs');
+const { concatList, normalizeArgs, exportArgs, thumbArgs, cutArgs } = require('../core/ffargs');
 const { h264ParamSets, canCopyJoin, mergeCopyArgs, encodeTarget, mergeEncodeArgs, progressSec } = require('../core/merge');
 
 function ffmpegPath() {
@@ -183,4 +183,30 @@ async function mergeVideos({ inputs, outPath, workDir, onProgress = () => {} }) 
   };
 }
 
-module.exports = { ffmpegPath, run, probe, paramSets, exportRecording, mergeVideos };
+// Arma el video editado a partir del original: se queda con los tramos "kept" y los pega.
+// Escribe primero en un archivo aparte; outPath solo se toca si salió bien.
+async function cutVideo({ inPath, outPath, kept, onProgress = () => {} }) {
+  if (!fs.existsSync(inPath)) throw new Error('No encontré el video original');
+  const info = await probe(inPath);
+  if (!info.width) throw new Error('ffmpeg no pudo leer el video original');
+  const total = kept.reduce((n, k) => n + k[1] - k[0], 0);
+  const tmp = outPath.replace(/\.mp4$/i, '') + '.editando.mp4';
+  const r = await run(cutArgs({ inPath, outPath: tmp, kept, hasAudio: !!info.audioCodec }), {
+    onStderr: (chunk) => { const t = progressSec(chunk); if (t != null && total > 0) onProgress(Math.min(0.99, t / total)); },
+  });
+  const out = r.code === 0 && fs.existsSync(tmp) ? await probe(tmp) : null;
+  if (!out || !out.width || Math.abs(out.durationSec - total) > Math.max(1.5, kept.length * 0.25)) {
+    fs.rmSync(tmp, { force: true });
+    throw new Error('ffmpeg no pudo armar el video editado: ' + r.stderr.split(/\r?\n/).slice(-6).join(' | '));
+  }
+  return { tmpPath: tmp, durationSec: out.durationSec, width: out.width, height: out.height };
+}
+
+// Saca la miniatura de un video (cerca del principio).
+async function makeThumb(inPath, thumbPath, durationSec) {
+  const at = Math.min(1, (durationSec || 2) / 2);
+  const t = await run(thumbArgs({ inPath, outPath: thumbPath, atSec: at.toFixed(2) }));
+  return t.code === 0 && fs.existsSync(thumbPath) ? thumbPath : null;
+}
+
+module.exports = { ffmpegPath, run, probe, paramSets, exportRecording, mergeVideos, cutVideo, makeThumb };

@@ -39,4 +39,29 @@ function thumbArgs({ inPath, outPath, atSec }) {
   return ['-y', '-ss', String(atSec), '-i', inPath, '-frames:v', '1', '-vf', 'scale=1280:-2', '-q:v', '3', outPath];
 }
 
-module.exports = { concatList, normalizeArgs, exportArgs, thumbArgs };
+// Arma el video editado: se queda con los tramos "kept" ([[desde, hasta], ...] en segundos del
+// original) y los pega uno detrás del otro. Recodifica, para que cada corte caiga justo donde se marcó.
+function cutArgs({ inPath, outPath, kept, hasAudio }) {
+  if (!kept || !kept.length) throw new Error('No queda nada del video');
+  const f = (n) => Number(n).toFixed(3);
+  const parts = [];
+  let joined = '';
+  kept.forEach(([a, b], i) => {
+    parts.push(`[0:v:0]trim=start=${f(a)}:end=${f(b)},setpts=PTS-STARTPTS[v${i}]`);
+    joined += `[v${i}]`;
+    if (hasAudio) {
+      parts.push(`[0:a:0]atrim=start=${f(a)}:end=${f(b)},asetpts=PTS-STARTPTS[a${i}]`);
+      joined += `[a${i}]`;
+    }
+  });
+  parts.push(`${joined}concat=n=${kept.length}:v=1:a=${hasAudio ? 1 : 0}[v]${hasAudio ? '[a]' : ''}`);
+  return [
+    '-y', '-i', inPath,
+    '-filter_complex', parts.join(';'),
+    '-map', '[v]', ...(hasAudio ? ['-map', '[a]', '-c:a', 'aac', '-b:a', '192k', '-ar', '48000'] : ['-an']),
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '16', '-pix_fmt', 'yuv420p',
+    '-movflags', '+faststart', outPath,
+  ];
+}
+
+module.exports = { concatList, normalizeArgs, exportArgs, thumbArgs, cutArgs };

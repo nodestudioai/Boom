@@ -54,8 +54,9 @@ function offsetSegments(segments, offset) {
   }));
 }
 
-// Arma los subtítulos (cues) a partir de las palabras.
-function buildCues(segments) {
+// Arma los subtítulos (cues) a partir de las palabras. Con withWords, cada uno lleva sus palabras
+// (sirven para el estilo "Profesional", que marca la palabra que se está diciendo).
+function buildCues(segments, { withWords = false } = {}) {
   const cues = [];
   let cur = null;
   const flush = () => { if (cur && cur.text) cues.push(cur); cur = null; };
@@ -70,8 +71,9 @@ function buildCues(segments) {
         const endsSentence = /[.!?…]$/.test(cur.text) && cur.text.length >= LINE_CHARS * 0.6;
         if (text.length > MAX_CHARS || w.end - cur.start > MAX_SEC || pause > PAUSE_SEC || endsSentence) flush();
       }
-      if (!cur) cur = { start: w.start, end: w.end, text: w.word };
+      if (!cur) cur = { start: w.start, end: w.end, text: w.word, ...(withWords ? { words: [] } : {}) };
       else { cur.text += ' ' + w.word; cur.end = w.end; }
+      if (withWords) cur.words.push({ start: round3(w.start), end: round3(w.end), word: w.word });
     }
     flush(); // cada frase de Whisper arranca un subtítulo nuevo
   }
@@ -95,27 +97,7 @@ function splitEvenly(seg) {
   return parts.map((word, i) => ({ start: seg.start + i * step, end: seg.start + (i + 1) * step, word }));
 }
 
-// Parte un texto largo en dos renglones parejos.
-function wrap(text) {
-  if (text.length <= LINE_CHARS) return text;
-  const mid = text.length / 2;
-  let best = -1;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === ' ' && (best < 0 || Math.abs(i - mid) < Math.abs(best - mid))) best = i;
-  }
-  return best < 0 ? text : text.slice(0, best) + '\n' + text.slice(best + 1);
-}
-
-function vttTime(sec) {
-  const ms = Math.max(0, Math.round(sec * 1000));
-  const h = Math.floor(ms / 3600000), m = Math.floor((ms % 3600000) / 60000), s = Math.floor((ms % 60000) / 1000);
-  const p = (n, w = 2) => String(n).padStart(w, '0');
-  return `${p(h)}:${p(m)}:${p(s)}.${p(ms % 1000, 3)}`;
-}
-
-function toVtt(cues) {
-  const body = cues.map((c, i) => `${i + 1}\n${vttTime(c.start)} --> ${vttTime(c.end)}\n${wrap(c.text.replace(/-->/g, '→'))}\n`);
-  return 'WEBVTT\n\n' + body.join('\n');
-}
+// El formato WebVTT vive en edits.js (lo comparten la app, el Worker y el navegador).
+const { wrap, vttTime, toVtt } = require('./edits');
 
 module.exports = { chunkPlan, parseSilences, offsetSegments, buildCues, wrap, vttTime, toVtt };
